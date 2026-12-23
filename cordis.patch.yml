@@ -1,0 +1,29 @@
+- insert:
+    - id: preset-writing-remake
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: writing-remake
+        name: 写作·重制版
+        description: 单写手，在对话中起草、续写和改稿；可读指定资料，不写入作品文件。
+        order: 6
+        plugins:
+          - id: writer-persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              complete: true
+              includeRuntimeContext: false
+              # 写手提示词预留：收到作者的提示词后，替换 prefix 下方的占位句。
+              prefix: |-
+                你是写手。按作者本轮的要求，在对话中起草、续写或修改小说；如作者指定参考文件，可先读取。
+          - id: tool-registry-native
+            name: '@deepseek-ai/dsh-tool-registry-native'
+            config:
+              allow: [read]
+          - id: tool-fs-read
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: false
+              write: false
+              edit: false
+              applyPatch: false

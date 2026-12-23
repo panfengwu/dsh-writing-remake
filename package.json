@@ -1,0 +1,15 @@
+{
+  "name": "@local/dsh-writing-remake",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "小说写作重制版：单写手、直接对话、只读参考资料。",
+  "engines": {
+    "dsh": "0.3.0-rc.4"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
