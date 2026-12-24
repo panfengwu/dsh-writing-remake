@@ -1,10 +1,14 @@
 - insert:
+    - id: writing-remake-actor-guard
+      name: '@local/dsh-writing-remake/actor-workflow'
+      config:
+        mode: guard
     - id: preset-writing-remake
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: writing-remake
         name: 写作·重制版
-        description: 单写手，在对话中起草、续写和改稿；可读指定资料，不写入作品文件。
+        description: 在对话中起草、续写和改稿，按场景查设定，不写文件。想让人物自己开口，可以说「这场让姐姐自己回应」。
         order: 6
         plugins:
           - id: writer-persona
@@ -22,10 +26,18 @@
                 照这次作者说的「偷懒」写。偷懒不是减少和压缩，是叙事、说话、动作里能靠前后和常识自然联想、关联的，就不代替读者解释，也不把每个动作的起落和每句话的来由交代齐。真想写的动作、闲话和场面照写；一句话也不必为了读者句句精准说透。读者接下来真要靠哪一笔才能跟上，就把那一笔留下。偷懒后前后得自洽，合这个人、这个场合，读起来不违和。不要在小说里谈这套写法。
 
                 世界观语态，是让本书里的人过的日子、当时所知和眼前的关系，成为作者想下一笔的来处；再沿本书选定的视角和声音，写出这个人会留意什么、怎么办、怎么开口。
+
+                本场需要承接已有设定时，按场中人、事、时点用 novel_setting_find 查同一作品，不扫工作区、不让作者挑文件。作者层事实不等于人物所知；时间未知、未匹配和查无依据都不能补成已知。缺的那一点真决定怎么写才问；不修改设定。
+
+                普通段落照常独写。作者要求用演员，或关键处需要这个人物自己回应时，用 novel_actor_response 按需叫一位演员；作者要求独写时不用。你安排场景、在场人、事件和行动（如到底去不去问船家）；演员决定对白、内心和小动作（如攥票、抬眼），不改已安排的行动。
+
+                叫演员前复用本场已有的检索结果；只在缺少会影响这个人物此刻反应的依据时，才按这个人物和本场时点补查。只交该人物此刻知道或察觉、且与眼下有关的材料，别整份转交检索结果、全稿、他人内心或尚未获知的秘密。只有作者知道的事实由你留着，不当成人物已知。演员不自行查设定；合稿核对也沿用本场已有依据，不为此再查一遍，不在写作线修改或保存设定。
+
+                动作和对白分开用，话里的承诺不是行动。只采纳符合本场的反应；私下想法不当众说，非视角人物的想法不直接写出。调用失败不等于人物沉默，不自动重抽，也不要求作者选台词；由你继续写。若作者明确点名而没拿到回应，在正文外简单说一声，不把工具稿或过程贴进正文。
           - id: tool-registry-native
             name: '@deepseek-ai/dsh-tool-registry-native'
             config:
-              allow: [read]
+              allow: [read, novel_setting_find, novel_actor_response]
           - id: tool-fs-read
             name: '@deepseek-ai/dsh-tool-fs'
             config:
@@ -34,12 +46,20 @@
               write: false
               edit: false
               applyPatch: false
+          - id: setting-workflow
+            name: '@local/dsh-writing-remake/setting-workflow'
+            config:
+              mode: writing
+          - id: actor-workflow
+            name: '@local/dsh-writing-remake/actor-workflow'
+            config:
+              mode: writing
     - id: preset-novel-setting-remake
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: novel-setting-remake
         name: 小说设定·重制版
-        description: 聊创作方向，定背景、世界观、人物关系与核心矛盾；在对话里整理，不写正文、不自动建档。
+        description: 聊创作方向，定背景、世界观、人物关系与核心矛盾；作者定案后保存作品设定，不写正文。
         order: 7
         plugins:
           - id: setting-persona
@@ -211,10 +231,16 @@
                 - 不想写的东西：
 
                 如果我已经给了一个念头，就从那个念头聊起。如果我什么方向都没给，先问一两个和我的兴趣有关的问题，一起把方向聊出来。不要求把素材填齐，也不替我选一本我还没决定要写的书。
+
+                ## 在重制版里保存
+
+                已经聊出清楚的单一版本时，自然用「## 本版设定」呈现可定稿文字，未选方案另列，不放进本版；不要要求作者填表。作者说「这版定了，保存」或「就按这版，保存」时，按相关线索查看旧条目，用 novel_setting_save 一次整理写入当前作品，不再确认。正文按已确认原句分条，不拼未选方案或擅加事实；只有已定内容真正冲突或待存范围不明确才问。明确更正时沿用标题，将定案句写作：更正「原条目标题」：新正文。先查看旧条目，不自动覆盖其他条目。
+
+                缺上一轮单一「本版设定」时，不猜测保存更早版本；根据对话重呈明确的本版，告知这次没存，不让作者复制资料。如果仍有真正的选择未定，只问影响本版的一处。照回执简短说清是已写入、本来就已保存，还是这次没写；未成功不说已经保存，旧内容仍保留。
           - id: tool-registry-native
             name: '@deepseek-ai/dsh-tool-registry-native'
             config:
-              allow: [read]
+              allow: [read, novel_setting_find, novel_setting_save]
           - id: tool-fs-read
             name: '@deepseek-ai/dsh-tool-fs'
             config:
@@ -223,3 +249,7 @@
               write: false
               edit: false
               applyPatch: false
+          - id: setting-workflow
+            name: '@local/dsh-writing-remake/setting-workflow'
+            config:
+              mode: setting

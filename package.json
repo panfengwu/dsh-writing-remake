@@ -3,7 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "小说写作重制版：设定与写作两个独立预设，在对话中工作，只读参考资料。",
+  "description": "小说写作重制版：作者确认后保存作品设定，写手按场景查用。两个独立预设。",
+  "exports": {
+    ".": "./index.js",
+    "./setting-workflow": "./setting-workflow.js",
+    "./actor-workflow": "./actor-workflow.js"
+  },
   "engines": {
     "dsh": "0.3.0-rc.4"
   },
