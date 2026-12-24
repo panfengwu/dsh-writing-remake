@@ -211,6 +211,9 @@ test('the bundle still has exactly two user-selectable presets and only writing 
     readFile(new URL('./package.json', import.meta.url), 'utf8').then(JSON.parse),
   ])
   assert.equal(manifest.exports['./actor-workflow'], './actor-workflow.js')
+  assert.equal(manifest.exports['./actor-workflow.js'], './actor-workflow.js')
+  assert.equal((await import('@local/dsh-writing-remake/actor-workflow.js')).apply, apply)
+  assert.equal([...yaml.matchAll(/^\s+name: '@local\/dsh-writing-remake\/actor-workflow\.js'$/gmu)].length, 2)
   assert.deepEqual([...yaml.matchAll(/^    - id: (preset-\S+)$/gmu)].map(m => m[1]), ['preset-writing-remake', 'preset-novel-setting-remake'])
   const [writing, setting] = yaml.split('    - id: preset-novel-setting-remake')
   assert.match(writing, /mode: guard/u)

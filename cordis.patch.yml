@@ -1,6 +1,6 @@
 - insert:
     - id: writing-remake-actor-guard
-      name: '@local/dsh-writing-remake/actor-workflow'
+      name: '@local/dsh-writing-remake/actor-workflow.js'
       config:
         mode: guard
     - id: preset-writing-remake
@@ -47,11 +47,11 @@
               edit: false
               applyPatch: false
           - id: setting-workflow
-            name: '@local/dsh-writing-remake/setting-workflow'
+            name: '@local/dsh-writing-remake/setting-workflow.js'
             config:
               mode: writing
           - id: actor-workflow
-            name: '@local/dsh-writing-remake/actor-workflow'
+            name: '@local/dsh-writing-remake/actor-workflow.js'
             config:
               mode: writing
     - id: preset-novel-setting-remake
@@ -250,6 +250,6 @@
               edit: false
               applyPatch: false
           - id: setting-workflow
-            name: '@local/dsh-writing-remake/setting-workflow'
+            name: '@local/dsh-writing-remake/setting-workflow.js'
             config:
               mode: setting
