@@ -1,0 +1,4 @@
+- insert:
+    - id: setting-isolated-debug-host
+      name: "@local/dsh-setting-isolated-debug/host.js"
+      config: {}

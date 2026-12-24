@@ -1,0 +1,28 @@
+{
+  "name": "@local/dsh-setting-isolated-debug",
+  "private": true,
+  "version": "0.0.1",
+  "type": "module",
+  "description": "仅用隔离临时作品验证小说设定工具，不替换现用版",
+  "engines": {
+    "dsh": "0.3.0-rc.4"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./host.js": "./host.js",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "index.js",
+    "host.js",
+    "setting-workflow.js",
+    "cordis.patch.yml",
+    "locale",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
