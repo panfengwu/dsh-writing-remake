@@ -7,6 +7,8 @@ const MARK = '<!-- dsh-novel-setting:v1 -->\n# 作品设定\n'
 const META = '<!-- setting: '
 const MAX_BYTES = 512 * 1024
 const MAX_ENTRIES = 800
+const MAX_HITS = 12
+const MAX_HIT_BYTES = 12000
 const HISTORY_PAGE_SIZE = 2
 const BUTTON = /^(?:(?:这版定了|这版确定|就按这版|这版确认)[，,、。\s]+(?:请)?保存|(?:请)?保存(?:这版|已定设定|设定))[。！!]?$/u
 // Recognize explicit draft labels, including ordinals; this is not an intent classifier.
@@ -284,8 +286,11 @@ async function load(ctx, place, signal) {
 }
 
 const result = (code, message) => ({ ok: false, code, message })
-function explain(error) {
+function explain(error, overview = false) {
   if (error instanceof SettingError) return result(error.code, error.message)
+  if (overview && ['FS_SANDBOX_DENIED', 'EACCES', 'EPERM'].includes(error?.code)) {
+    return result('READ_DENIED', '当前权限不允许读取作品设定。')
+  }
   switch (error?.code) {
     case 'FS_STALE_VERSION': case 'FS_NOT_OBSERVED': case 'FS_ALREADY_EXISTS': case 'FS_EXISTS': case 'FS_SAME_TARGET':
       return result('STALE_FILE', '设定文件在操作期间已变化；未覆盖，请重新查看。')
@@ -317,6 +322,7 @@ const blank = value => value === undefined || value === ''
 function lookupInput(input, mode) {
   if (!object(input)) return input
   const args = { ...input }
+  if (mode === 'writing' && args.overview === false) delete args.overview
   for (const field of ['time', 'observer']) if (args[field] === '') delete args[field]
   for (const field of ['people', 'events']) {
     if (Array.isArray(args[field]) && !args[field].length) delete args[field]
@@ -327,8 +333,33 @@ function lookupInput(input, mode) {
   return args
 }
 
-function select(input, entries, mode) {
+function settingOverview(entries, exists) {
+  const hits = []
+  let withheld = 0, returnedBytes = 0
+  for (const { item, line } of entries) {
+    if (item.status === '人物所知') { withheld++; continue }
+    const { section, title, text, status, time } = item
+    const bytes = length(text)
+    if (hits.length >= MAX_HITS || returnedBytes + bytes > MAX_HIT_BYTES) continue
+    returnedBytes += bytes
+    hits.push({ section, title, text, status, ...(time === undefined ? {} : { time }),
+      use: status === '未知' ? '仍待定' : '作者层资料，不等于人物已知',
+      source: { path: FILE, line, heading: `${section} / ${title}` } })
+  }
+  const status = !exists ? 'missing' : !entries.length ? 'empty' : !hits.length ? 'withheld' : 'found'
+  const message = status === 'missing' ? '当前作品工作区没有已保存的设定文件。'
+    : status === 'empty' ? '读到了设定文件，但其中没有条目。'
+      : status === 'withheld' ? '读到了设定文件，但其中只有人物所知条目，不在概览中列出。' : undefined
+  return { ok: true, status, path: FILE, hits, withheld, truncated: hits.length + withheld < entries.length,
+    ...(message === undefined ? {} : { message }) }
+}
+
+function select(input, entries, mode, exists) {
   const args = lookupInput(input, mode)
+  if (mode === 'writing' && args?.overview === true) {
+    if (!only(args, ['overview'])) fail('INVALID_QUERY', '查看设定概况时不附带场景线索、文件路径或历史查询。')
+    return settingOverview(entries, exists)
+  }
   if (object(args) && Object.hasOwn(args, 'history')) return correctionHistory(args, entries, mode)
   if (!only(args, ['people', 'events', 'time', 'observer']) || !list(args.people) || !list(args.events, 90)
     || args.time !== undefined && !detail(args.time, 50) || args.observer !== undefined && !detail(args.observer, 50)) {
@@ -373,7 +404,7 @@ function select(input, entries, mode) {
       count.count++
       exactCounts.set(title, count)
     }
-    if (hits.length >= 12 || returnedBytes + length(item.text) > 12000) continue
+    if (hits.length >= MAX_HITS || returnedBytes + length(item.text) > MAX_HIT_BYTES) continue
     returnedBytes += length(item.text)
     hits.push({ ...item, timeMatch, match: exact ? '精确标题' : score === 0 ? '同一事件关联' : '直接匹配',
       use: canUseAsKnown ? '所知者称呼与时点吻合；同名须核是不是同一人'
@@ -410,20 +441,20 @@ export function apply(ctx, { mode } = {}) {
   ctx.effect(() => ctx.tools.register({
     name: FIND, description: mode === 'setting'
       ? '查这部作品的现行设定；也可单独按分类和标题查看更正前的原文。只读。'
-      : '按本场线索查这部作品已经保存的设定；回传相关条目和文件行号，不写文件。',
+      : '按本场线索查相关设定；作者要查看已保存的设定，或没有采用稿和场景线索就要求开写时，先只读查看概况。回传现行条目和文件行号，不写文件。',
     parameters: schema({ people: strs('相关人物，可带已知的不同称呼。'),
       events: strs(mode === 'setting' ? '事件、物件、地点或原条目标题，用于定位旧正文。' : '本场相关事件、物件或地点词。'),
       time: str('本场时点，用原设定的称呼；不确定则省略。'), observer: str('本场视角人物；只在所知者和时点明确吻合时提供人物已知。'),
       ...(mode === 'setting' ? { history: schema({ section: str('已存条目的确切分类。'), title: str('已存条目的确切标题。'),
         before: { type: 'integer', minimum: 0, description: '首页省略或传 0；看更早的记录时使用上一页的正数 nextBefore。' },
-      }, ['section', 'title']) } : {}) }), output,
+      }, ['section', 'title']) } : { overview: { type: 'boolean', description: '作者明确要查看已保存的设定或确认有没有设定，或要求开写但没有采用稿可接、没有场景线索时传 true；不带场景参数。按场查时不传。' } }) }), output,
     async execute(args, exec) {
       try {
         const place = await workspace(ctx, exec, requireSession)
         const { entries } = await load(ctx, place, exec.signal)
         place.assertCurrent()
-        return select(args, entries, mode)
-      } catch (error) { return explain(error) }
+        return select(args, entries, mode, Boolean(place.lst))
+      } catch (error) { return explain(error, mode === 'writing' && args?.overview === true) }
     },
   }))
   if (mode !== 'setting') return

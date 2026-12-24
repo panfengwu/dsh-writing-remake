@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-writing-remake",
-  "version": "0.1.2-rc.2",
+  "version": "0.1.2-rc.3",
   "private": true,
   "type": "module",
   "description": "小说写作重制版：作者确认后保存作品设定，写手按场景查用。两个独立预设。",
