@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { lstatSync, mkdtempSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { FILE, registerSettingTools } from './setting-workflow.js'
@@ -5,6 +6,13 @@ import { FILE, registerSettingTools } from './setting-workflow.js'
 export const inject = ['tools', 'fs', 'workingDirectory', 'sandboxPolicy', 'subagents']
 export const DEBUG_FIND = 'novel_setting_debug_find'
 export const DEBUG_SAVE = 'novel_setting_debug_save'
+
+const MARKER = '小说设定隔离测试'
+const ENABLE = /^启用小说设定隔离调试[。！!]?$/u
+const END = /^结束小说设定隔离调试[。！!]?$/u
+const PAGE = 512
+const GRANT_MS = 30 * 60_000
+const LOCAL_BASE = '/storage/Users/currentUser/Download/com.dshm.dshclient'
 
 const relay = (event, parent) => {
   const message = event?.data
@@ -14,112 +22,270 @@ const relay = (event, parent) => {
     && message.content.every(block => block.type === 'text' && typeof block.text === 'string')
 }
 
-const MARKER = '小说设定隔离测试'
-// This marker only labels a fixture; a recent real author request in its actual
-// parent is the authority. Nothing machine-specific is stored in the bundle.
+function authorCommand(session, event) {
+  const message = event?.data
+  const [block, ...extra] = Array.isArray(message?.content) ? message.content : []
+  if (event?.type !== 'user/message' || !session.isOwnSeq(event.seq) || message.role !== 'user'
+    || message.source?.kind !== 'user' || typeof message.source.rpcId !== 'string' || !message.source.rpcId
+    || message.source.principal !== undefined || block?.type !== 'text' || extra.length || typeof block.text !== 'string') return
+  const command = block.text.trim()
+  if (END.test(command)) return 'end'
+  if (ENABLE.test(command)) return 'enable'
+}
+
+// The Host, not a tool argument or relay text, assigns source attribution.
 export async function authorAskedForDebug(ctx, exec, child) {
-  const root = ctx.subagents.rootOf(exec.agent)?.session
-  if (!root?.id || root.id !== child.header.parentSession || root.header.origin === 'subagent'
-    || (root.header.delegationDepth ?? 0) !== 0 || ctx.workingDirectory.host(root) != null) return false
-  const events = await root.readEvents(Math.max(0, root.seq - 512), root.seq)
-  return events.some(event => event.type === 'user/message' && root.isOwnSeq(event.seq)
-    && event.data.role === 'user' && event.data.source?.kind === 'user'
-    && typeof event.data.source.rpcId === 'string' && event.data.source.rpcId
-    && event.data.source.principal === undefined && Number.isFinite(event.time)
-    && event.time <= Date.now() && Date.now() - event.time < 30 * 60_000
-    && event.data.content?.length === 1 && event.data.content[0].type === 'text'
-    && /^(?:启用小说设定隔离调试|(?:那就)?上传(?:并)?安装)[。！!]?$/u.test(event.data.content[0].text.trim()))
-}
-
-export function apply(ctx) {
-  return registerDebug(ctx, { authorizeParent: (exec, child) => authorAskedForDebug(ctx, exec, child) },
-    '/storage/Users/currentUser/Download/com.dshm.dshclient')
-}
-
-// The Host chooses the base and authorization function. Tool arguments cannot.
-export function registerDebug(ctx, { authorizeParent } = {}, base) {
-  if (typeof authorizeParent !== 'function') throw new Error('缺少隔离测试授权策略。')
-  let folder, file, initial
-  function checkFolder() {
-    const current = lstatSync(folder)
-    if (!current.isDirectory() || current.dev !== initial.dev || current.ino !== initial.ino || realpathSync(folder) !== folder) {
-      throw new Error('临时目录不是本次调试创建的目录。')
+  const parent = ctx.subagents.rootOf(exec.agent)?.session
+  if (!parent?.id || parent.id !== child.header.parentSession || parent.header.origin === 'subagent'
+    || (parent.header.delegationDepth ?? 0) !== 0 || ctx.workingDirectory.host(parent) != null) return
+  const head = parent.seq, firstOwn = parent.inheritedEventCount
+  const catalog = []
+  for (let end = head; end > firstOwn;) {
+    const start = Math.max(firstOwn, end - PAGE)
+    const events = await parent.readEvents(start, end)
+    // A concurrent end/enable may have invalidated this immutable snapshot.
+    if (parent.seq !== head) return
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i], command = authorCommand(parent, event)
+      if (command) {
+        const now = Date.now()
+        if (command !== 'enable' || !Number.isFinite(event.time) || event.time > now || now - event.time >= GRANT_MS) return
+        const first = catalog.findLast(row => row.data.childCreatedAt > event.time)
+        if (first?.data.childId === child.id && first.data.childCreatedAt === child.header.createdAt) {
+          return { parent, head, grant: event.seq, expires: event.time + GRANT_MS }
+        }
+        return
+      }
+      if (event.type === 'subagent/catalog' && parent.isOwnSeq(event.seq)
+        && event.data.mode === 'continuable' && event.data.label === MARKER) catalog.push(event)
     }
+    end = start
   }
-  const fs = ctx.fs
-  function checkTarget(target) {
-    checkFolder()
-    if (fs.processPath(target) !== file) throw new Error('调试只允许操作自己的设定文件。')
+}
+
+export function apply(ctx) { return registerDebug(ctx, LOCAL_BASE) }
+
+export function registerDebug(ctx, base) {
+  const fs = ctx.fs, calls = new AsyncLocalStorage()
+  let activeRound, disposed = false
+  const debugScope = () => Object.assign(new Error('调试工具只供本轮作者授权的隔离子会话使用。'), { code: 'DEBUG_SCOPE' })
+  const readOnly = () => Object.assign(new Error('当前会话只读。'), { code: 'FS_SANDBOX_DENIED' })
+
+  function retire(round) {
+    round.stop.abort(debugScope())
+    clearTimeout(round.timer)
+    if (activeRound === round) activeRound = undefined
   }
-  let owner, release, policySession
-  const debugScope = () => Object.assign(new Error('调试工具只供本次隔离子会话使用。'), { code: 'DEBUG_SCOPE' })
-  const candidate = exec => {
-    const session = exec.agent?.session, h = session?.header
-    if (exec.host != null || !session?.id || h?.origin !== 'subagent' || h.delegationDepth !== 1
-      || typeof h.parentSession !== 'string' || ctx.workingDirectory.host(session) != null
-      || (owner && (owner.id !== session.id || owner.parent !== h.parentSession))) throw debugScope()
+  ctx.on('session/event', (session, event) => {
+    const round = activeRound
+    if (round?.parent.id === session.id && event.seq > round.grant && authorCommand(session, event)) retire(round)
+  })
+  ctx.effect(() => () => {
+    disposed = true
+    if (activeRound) retire(activeRound)
+  })
+
+  function candidate(exec) {
+    const session = exec.agent?.session, header = session?.header
+    if (disposed || exec.host != null || !session?.id || header?.origin !== 'subagent' || header.delegationDepth !== 1
+      || typeof header.parentSession !== 'string' || ctx.workingDirectory.host(session) != null) throw debugScope()
     return session
   }
-  const requireSession = exec => {
-    const session = candidate(exec)
-    if (!owner || !folder) throw debugScope()
-    return session
-  }
+
   async function bind(exec) {
-    const session = candidate(exec), parent = session.header.parentSession
-    if (!owner) {
-      const first = session.ownEvents().find(e => relay(e, parent))
-      if (!first || first.data.content[1]?.text.split('\n', 1)[0] !== MARKER || !(await authorizeParent(exec, session))) {
+    const session = candidate(exec), start = session.inheritedEventCount
+    const seed = (await session.readEvents(start, Math.min(start + PAGE, session.seq)))
+      .find(event => event.type === 'user/message' && session.isOwnSeq(event.seq))
+    if (!relay(seed, session.header.parentSession) || seed.data.content[1]?.text.split('\n', 1)[0] !== MARKER) throw debugScope()
+    const auth = await authorAskedForDebug(ctx, exec, session)
+    if (!auth || auth.parent.seq !== auth.head || session !== candidate(exec)) throw debugScope()
+    const { parent, grant, head, expires } = auth
+    const now = Date.now()
+    if (activeRound && activeRound.expires <= now) retire(activeRound)
+    if (expires <= now) throw debugScope()
+    if (activeRound && activeRound.parent.id !== parent.id) throw debugScope()
+    if (activeRound && (activeRound.grant !== grant || activeRound.parent !== parent)) {
+      if (activeRound.grant >= grant) throw debugScope()
+      retire(activeRound)
+    }
+    if (!activeRound) {
+      const round = { parent, grant, expires, childId: session.id, stop: new AbortController() }
+      round.timer = setTimeout(() => retire(round), expires - now)
+      round.timer.unref()
+      activeRound = round
+    }
+    const round = activeRound
+    if (round.childId !== session.id) throw debugScope()
+    const signal = AbortSignal.any([exec.signal, round.stop.signal])
+    const place = round.place
+    // The empty target is only used by common validation. It is never
+    // forwarded to the Host, and cannot select a real file.
+    const emptyDir = { path: join(base, '.小说设定未创建'), targetKey: 'empty-root' }
+    const emptyFile = { path: join(emptyDir.path, FILE), targetKey: 'empty-file' }
+    return { round, head, session, signal, place, emptyDir, emptyFile, write: exec.definition.name === DEBUG_SAVE }
+  }
+
+  function current() {
+    const call = calls.getStore()
+    if (!call) throw debugScope()
+    call.signal.throwIfAborted()
+    if (call.round.expires <= Date.now()) retire(call.round)
+    if (activeRound !== call.round || ctx.workingDirectory.host(call.round.parent) != null
+      || ctx.workingDirectory.host(call.session) != null) throw debugScope()
+    return call
+  }
+
+  // Cancel promptly on events; also re-read committed tails before actual
+  // I/O and before returning results, even if the observer has not arrived.
+  async function refresh(call) {
+    current()
+    const { parent, grant } = call.round
+    while (parent.seq !== call.head) {
+      const end = parent.seq
+      if (end < call.head) throw debugScope()
+      const events = await parent.readEvents(call.head, end)
+      if (events.some(event => event.seq > grant && authorCommand(parent, event))) {
+        retire(call.round)
         throw debugScope()
       }
-      candidate(exec)
-      if (!owner) {
-        folder = mkdtempSync(join(realpathSync(base), '小说设定临时验证-'))
-        file = join(folder, FILE)
-        initial = lstatSync(folder)
-        owner = { id: session.id, parent }
-      }
-    }
-    if (policySession !== session) {
-      release?.()
-      const policy = ctx.sandboxPolicy.resolve({ session })
-      release = policy.mode === 'workspace-write' ? ctx.sandboxPolicy.registerWritableRoot(session, folder) : undefined
-      policySession = session
+      call.head = end
+      current()
     }
   }
-  ctx.effect(() => () => release?.())
+
+  // No asynchronous gap from this fence to dispatch/return at each caller.
+  function assertAtHead(call) {
+    current()
+    if (call.round.parent.seq !== call.head) throw debugScope()
+  }
+
+  function checkFolder({ folder, initial }) {
+    const actual = lstatSync(folder)
+    if (!actual.isDirectory() || actual.dev !== initial.dev || actual.ino !== initial.ino || realpathSync(folder) !== folder) {
+      throw new Error('临时目录不是本轮调试创建的目录。')
+    }
+  }
+  function checkTarget(place, target) {
+    if (!place || fs.processPath(target) !== place.file) throw new Error('调试只允许操作自己的设定文件。')
+    checkFolder(place)
+  }
+  function writable(session) {
+    const policy = ctx.sandboxPolicy.resolve({ session })
+    if (!['workspace-write', 'danger-full-access'].includes(policy?.mode)) throw readOnly()
+    return policy
+  }
+
   registerSettingTools({
     effect: effect => ctx.effect(effect),
     fs: {
-      resolve: (...args) => fs.resolve(...args),
-      processPath: target => fs.processPath(target),
-      contains: (...args) => fs.contains(...args),
-      lstat: (...args) => fs.lstat(...args),
-      stat: (target, ...args) => { checkTarget(target); return fs.stat(target, ...args) },
-      readBytes: (target, ...args) => { checkTarget(target); return fs.readBytes(target, ...args) },
-      writeText: (target, ...args) => { checkTarget(target); return fs.writeText(target, ...args) },
+      resolve(name, options) {
+        const { place, emptyDir, emptyFile } = current(), folder = place?.folder ?? emptyDir.path
+        const root = name === folder && options.cwd === undefined
+        if (!root && (name !== FILE || options.cwd !== folder)) throw new Error('无效的隔离目标。')
+        if (!place) return root ? emptyDir : emptyFile
+        checkFolder(place)
+        return fs.resolve(name, options)
+      },
+      processPath(target) {
+        const { emptyDir, emptyFile } = current()
+        return target === emptyDir || target === emptyFile ? target.path : fs.processPath(target)
+      },
+      contains(root, target) {
+        const { place, emptyDir, emptyFile } = current()
+        return place ? fs.contains(root, target) : root === emptyDir && target === emptyFile
+      },
+      lstat(name, options, signal) {
+        const { place, emptyDir } = current()
+        if (name !== FILE || options.cwd !== (place?.folder ?? emptyDir.path)) throw new Error('无效的隔离目标。')
+        if (!place) return undefined
+        checkFolder(place)
+        return fs.lstat(name, options, signal)
+      },
+      stat(target, signal) {
+        checkTarget(current().place, target)
+        return fs.stat(target, signal)
+      },
+      async readBytes(target, signal, limit) {
+        const call = current()
+        await refresh(call)
+        assertAtHead(call)
+        checkTarget(call.place, target)
+        return fs.readBytes(target, signal, limit)
+      },
+      async writeText(target, data, intent, signal) {
+        const call = current(), { round, session } = call
+        if (!call.write) throw debugScope()
+        await refresh(call)
+        assertAtHead(call)
+        let place = call.place
+        if (!place) {
+          if (target !== call.emptyFile || intent.kind !== 'createIfAbsent' || round.place) {
+            throw Object.assign(new Error('临时目标已变化。'), { code: 'FS_STALE_VERSION' })
+          }
+          writable(session)
+          const folder = mkdtempSync(join(realpathSync(base), '小说设定临时验证-'))
+          place = { folder, file: join(folder, FILE), initial: lstatSync(folder) }
+          round.place = place
+          target = await fs.resolve(FILE, { cwd: place.folder, signal })
+          await refresh(call)
+          assertAtHead(call)
+        }
+        checkTarget(place, target)
+        let policy = writable(session)
+        if (policy.mode === 'workspace-write') {
+          const release = ctx.sandboxPolicy.registerWritableRoot(session, place.folder)
+          try { policy = writable(session) } finally { release() }
+        }
+        await fs.writeText(target, data, intent, signal, policy)
+        call.written = place
+      },
     },
-    workingDirectory: { get: () => folder, host: session => ctx.workingDirectory.host(session) },
+    workingDirectory: {
+      get: () => { const { place, emptyDir } = current(); return place?.folder ?? emptyDir.path },
+      host: session => ctx.workingDirectory.host(session),
+    },
     sandboxPolicy: ctx.sandboxPolicy,
     tools: { register: tool => ctx.tools.register({
       ...tool,
       description: `仅在隔离临时作品验证：${tool.description}`,
       async execute(args, exec) {
-        try { await bind(exec); checkFolder() }
-        catch (error) {
+        try {
+          const call = await bind(exec)
+          return await calls.run(call, async () => {
+            await refresh(call)
+            assertAtHead(call)
+            const result = await tool.execute(args, { ...exec, signal: call.signal })
+            try {
+              await refresh(call)
+              assertAtHead(call)
+            } catch (error) {
+              // Revocation cannot undo an already-confirmed guarded write. Give
+              // its receipt, but never read from or refer to another round.
+              if (call.written && result.ok && result.status === 'saved') {
+                return { ...result, debugFile: call.written.file,
+                  message: '写入已在原调试轮次完成；返回回执时该调用的授权已失效或无法复核。' }
+              }
+              throw error
+            }
+            const place = call.written ?? call.place
+            return result.ok && place ? { ...result, debugFile: place.file } : result
+          })
+        } catch (error) {
           return error?.code === 'DEBUG_SCOPE' ? { ok: false, code: error.code, message: error.message }
-            : { ok: false, code: 'DEBUG_SETUP', message: '无法绑定临时作品；未读写文件。' }
+            : { ok: false, code: 'DEBUG_SETUP', message: '未能完成临时作品调试操作。' }
         }
-        const result = await tool.execute(args, exec)
-        return result.ok ? { ...result, debugFile: file } : result
       },
     }) },
   }, {
     mode: 'setting', findName: DEBUG_FIND, saveName: DEBUG_SAVE,
-    requireSession,
+    requireSession(exec) {
+      const call = current()
+      if (candidate(exec) !== call.session) throw debugScope()
+      return call.session
+    },
     selectInput(events) {
       const event = events.findLast(e => e.type === 'user/message')
-      if (relay(event, owner?.parent) && event.data.content.length === 2) {
+      if (relay(event, current().round.parent.id) && event.data.content.length === 2) {
         return { event, text: event.data.content[1].text }
       }
     },

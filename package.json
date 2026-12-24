@@ -1,7 +1,7 @@
 {
   "name": "@local/dsh-setting-isolated-debug",
   "private": true,
-  "version": "0.0.2",
+  "version": "0.0.3",
   "type": "module",
   "description": "仅用隔离临时作品验证小说设定工具，不替换现用版",
   "engines": {
