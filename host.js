@@ -6,10 +6,13 @@ import { FILE, registerSettingTools } from './setting-workflow.js'
 export const inject = ['tools', 'fs', 'workingDirectory', 'sandboxPolicy', 'subagents']
 export const DEBUG_FIND = 'novel_setting_debug_find'
 export const DEBUG_SAVE = 'novel_setting_debug_save'
+export const DEBUG_COLD_FIND = 'novel_setting_debug_cold_find'
 
 const MARKER = '小说设定隔离测试'
+const COLD_MARKER = '小说设定冷读测试'
 const ENABLE = /^启用小说设定隔离调试[。！!]?$/u
-const END = /^结束小说设定隔离调试[。！!]?$/u
+const END = /^结束小说设定(?:隔离调试|冷读验收)[。！!]?$/u
+const ENABLE_COLD = /^启用小说设定冷读验收 (小说设定临时验证-[a-zA-Z0-9]{6})[。！!]?$/u
 const PAGE = 512
 const GRANT_MS = 30 * 60_000
 const LOCAL_BASE = '/storage/Users/currentUser/Download/com.dshm.dshclient'
@@ -29,12 +32,15 @@ function authorCommand(session, event) {
     || message.source?.kind !== 'user' || typeof message.source.rpcId !== 'string' || !message.source.rpcId
     || message.source.principal !== undefined || block?.type !== 'text' || extra.length || typeof block.text !== 'string') return
   const command = block.text.trim()
-  if (END.test(command)) return 'end'
-  if (ENABLE.test(command)) return 'enable'
+  if (END.test(command)) return { kind: 'end' }
+  if (ENABLE.test(command)) return { kind: 'write' }
+  const cold = ENABLE_COLD.exec(command)
+  if (cold) return { kind: 'cold', leaf: cold[1] }
 }
 
 // The Host, not a tool argument or relay text, assigns source attribution.
-export async function authorAskedForDebug(ctx, exec, child) {
+export async function authorAskedForDebug(ctx, exec, child, kind = 'write') {
+  const marker = kind === 'cold' ? COLD_MARKER : MARKER
   const parent = ctx.subagents.rootOf(exec.agent)?.session
   if (!parent?.id || parent.id !== child.header.parentSession || parent.header.origin === 'subagent'
     || (parent.header.delegationDepth ?? 0) !== 0 || ctx.workingDirectory.host(parent) != null) return
@@ -49,15 +55,15 @@ export async function authorAskedForDebug(ctx, exec, child) {
       const event = events[i], command = authorCommand(parent, event)
       if (command) {
         const now = Date.now()
-        if (command !== 'enable' || !Number.isFinite(event.time) || event.time > now || now - event.time >= GRANT_MS) return
+        if (command.kind !== kind || !Number.isFinite(event.time) || event.time > now || now - event.time >= GRANT_MS) return
         const first = catalog.findLast(row => row.data.childCreatedAt > event.time)
         if (first?.data.childId === child.id && first.data.childCreatedAt === child.header.createdAt) {
-          return { parent, head, grant: event.seq, expires: event.time + GRANT_MS }
+          return { parent, head, grant: event.seq, expires: event.time + GRANT_MS, leaf: command.leaf }
         }
         return
       }
       if (event.type === 'subagent/catalog' && parent.isOwnSeq(event.seq)
-        && event.data.mode === 'continuable' && event.data.label === MARKER) catalog.push(event)
+        && event.data.mode === 'continuable' && event.data.label === marker) catalog.push(event)
     }
     end = start
   }
@@ -69,6 +75,7 @@ export function registerDebug(ctx, base) {
   const fs = ctx.fs, calls = new AsyncLocalStorage()
   let activeRound, disposed = false
   const debugScope = () => Object.assign(new Error('调试工具只供本轮作者授权的隔离子会话使用。'), { code: 'DEBUG_SCOPE' })
+  const coldTarget = () => Object.assign(new Error('找不到可冷读的隔离测试文件，或该文件已更换。'), { code: 'DEBUG_COLD_TARGET' })
   const readOnly = () => Object.assign(new Error('当前会话只读。'), { code: 'FS_SANDBOX_DENIED' })
 
   function retire(round) {
@@ -94,10 +101,12 @@ export function registerDebug(ctx, base) {
 
   async function bind(exec) {
     const session = candidate(exec), start = session.inheritedEventCount
+    const kind = exec.definition.name === DEBUG_COLD_FIND ? 'cold' : 'write'
+    const marker = kind === 'cold' ? COLD_MARKER : MARKER
     const seed = (await session.readEvents(start, Math.min(start + PAGE, session.seq)))
       .find(event => event.type === 'user/message' && session.isOwnSeq(event.seq))
-    if (!relay(seed, session.header.parentSession) || seed.data.content[1]?.text.split('\n', 1)[0] !== MARKER) throw debugScope()
-    const auth = await authorAskedForDebug(ctx, exec, session)
+    if (!relay(seed, session.header.parentSession) || seed.data.content[1]?.text.split('\n', 1)[0] !== marker) throw debugScope()
+    const auth = await authorAskedForDebug(ctx, exec, session, kind)
     if (!auth || auth.parent.seq !== auth.head || session !== candidate(exec)) throw debugScope()
     const { parent, grant, head, expires } = auth
     const now = Date.now()
@@ -109,20 +118,21 @@ export function registerDebug(ctx, base) {
       retire(activeRound)
     }
     if (!activeRound) {
-      const round = { parent, grant, expires, childId: session.id, stop: new AbortController() }
+      const place = kind === 'cold' ? openColdPlace(auth.leaf) : undefined
+      const round = { parent, grant, expires, kind, place, childId: session.id, stop: new AbortController() }
       round.timer = setTimeout(() => retire(round), expires - now)
       round.timer.unref()
       activeRound = round
     }
     const round = activeRound
-    if (round.childId !== session.id) throw debugScope()
+    if (round.childId !== session.id || round.kind !== kind) throw debugScope()
     const signal = AbortSignal.any([exec.signal, round.stop.signal])
     const place = round.place
     // The empty target is only used by common validation. It is never
     // forwarded to the Host, and cannot select a real file.
     const emptyDir = { path: join(base, '.小说设定未创建'), targetKey: 'empty-root' }
     const emptyFile = { path: join(emptyDir.path, FILE), targetKey: 'empty-file' }
-    return { round, head, session, signal, place, emptyDir, emptyFile, write: exec.definition.name === DEBUG_SAVE }
+    return { round, head, session, signal, place, emptyDir, emptyFile, write: kind === 'write' && exec.definition.name === DEBUG_SAVE }
   }
 
   function current() {
@@ -159,10 +169,27 @@ export function registerDebug(ctx, base) {
     if (call.round.parent.seq !== call.head) throw debugScope()
   }
 
-  function checkFolder({ folder, initial }) {
-    const actual = lstatSync(folder)
-    if (!actual.isDirectory() || actual.dev !== initial.dev || actual.ino !== initial.ino || realpathSync(folder) !== folder) {
+  // The source is selected by the direct author command, not by tool arguments.
+  function openColdPlace(leaf) {
+    try {
+      const root = realpathSync(base), folder = join(root, leaf)
+      const initial = lstatSync(folder), file = join(folder, FILE)
+      if (!initial.isDirectory() || realpathSync(folder) !== folder) throw coldTarget()
+      const pinned = lstatSync(file)
+      if (!pinned.isFile() || pinned.nlink !== 1) throw coldTarget()
+      return { folder, file, initial, pinned }
+    } catch { throw coldTarget() }
+  }
+
+  function checkFolder({ folder, initial, file, pinned }) {
+    const actual = lstatSync(folder, { throwIfNoEntry: false })
+    if (!actual?.isDirectory() || actual.dev !== initial.dev || actual.ino !== initial.ino || realpathSync(folder) !== folder) {
+      if (pinned) throw coldTarget()
       throw new Error('临时目录不是本轮调试创建的目录。')
+    }
+    if (pinned) {
+      const current = lstatSync(file, { throwIfNoEntry: false })
+      if (!current?.isFile() || current.nlink !== 1 || current.dev !== pinned.dev || current.ino !== pinned.ino) throw coldTarget()
     }
   }
   function checkTarget(place, target) {
@@ -175,7 +202,7 @@ export function registerDebug(ctx, base) {
     return policy
   }
 
-  registerSettingTools({
+  const context = {
     effect: effect => ctx.effect(effect),
     fs: {
       resolve(name, options) {
@@ -247,7 +274,7 @@ export function registerDebug(ctx, base) {
     sandboxPolicy: ctx.sandboxPolicy,
     tools: { register: tool => ctx.tools.register({
       ...tool,
-      description: `仅在隔离临时作品验证：${tool.description}`,
+      description: tool.name === DEBUG_COLD_FIND ? `只读冷读验收：${tool.description}` : `仅在隔离临时作品验证：${tool.description}`,
       async execute(args, exec) {
         try {
           const call = await bind(exec)
@@ -268,21 +295,23 @@ export function registerDebug(ctx, base) {
               throw error
             }
             const place = call.written ?? call.place
+            if (place?.pinned) checkFolder(place)
             return result.ok && place ? { ...result, debugFile: place.file } : result
           })
         } catch (error) {
-          return error?.code === 'DEBUG_SCOPE' ? { ok: false, code: error.code, message: error.message }
+          return ['DEBUG_SCOPE', 'DEBUG_COLD_TARGET'].includes(error?.code) ? { ok: false, code: error.code, message: error.message }
             : { ok: false, code: 'DEBUG_SETUP', message: '未能完成临时作品调试操作。' }
         }
       },
     }) },
-  }, {
-    mode: 'setting', findName: DEBUG_FIND, saveName: DEBUG_SAVE,
-    requireSession(exec) {
-      const call = current()
-      if (candidate(exec) !== call.session) throw debugScope()
-      return call.session
-    },
+  }
+  function requireSession(exec) {
+    const call = current()
+    if (candidate(exec) !== call.session) throw debugScope()
+    return call.session
+  }
+  registerSettingTools(context, {
+    mode: 'setting', findName: DEBUG_FIND, saveName: DEBUG_SAVE, requireSession,
     selectInput(events) {
       const event = events.findLast(e => e.type === 'user/message')
       if (relay(event, current().round.parent.id) && event.data.content.length === 2) {
@@ -290,4 +319,5 @@ export function registerDebug(ctx, base) {
       }
     },
   })
+  registerSettingTools(context, { mode: 'writing', findName: DEBUG_COLD_FIND, requireSession })
 }
