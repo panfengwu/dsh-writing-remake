@@ -276,7 +276,24 @@ function correctionHistory(args, entries, mode) {
     source: { path: FILE, line: row.line - 1, heading: `${row.item.section} / ${row.item.title}` } }
 }
 
-function select(args, entries, mode) {
+const blank = value => value === undefined || value === ''
+
+// Native model calls can include all optional fields, filled with empty values.
+function lookupInput(input, mode) {
+  if (!object(input)) return input
+  const args = { ...input }
+  for (const field of ['time', 'observer']) if (args[field] === '') delete args[field]
+  for (const field of ['people', 'events']) {
+    if (Array.isArray(args[field]) && !args[field].length) delete args[field]
+  }
+  const h = args.history
+  if (mode === 'setting' && only(h, ['section', 'title', 'before']) && blank(h.section) && blank(h.title)
+    && (h.before === undefined || h.before === 0)) delete args.history
+  return args
+}
+
+function select(input, entries, mode) {
+  const args = lookupInput(input, mode)
   if (object(args) && Object.hasOwn(args, 'history')) return correctionHistory(args, entries, mode)
   if (!only(args, ['people', 'events', 'time', 'observer']) || !list(args.people) || !list(args.events)
     || args.time !== undefined && !detail(args.time, 50) || args.observer !== undefined && !detail(args.observer, 50)) {
@@ -393,7 +410,9 @@ export function registerSettingTools(ctx, { mode, findName = FIND, saveName = SA
         })) fail('UNCLEAR_REPLACEMENT', '请把更正目标和新正文写在同一行，不要把更正指令写成标题；未保存。')
         const changes = args.entries.map(input => {
           if (!object(input)) fail('INVALID_ENTRY', '条目格式不清。')
-          const { previous, ...values } = input
+          const { previous: oldBody, ...values } = input
+          const previous = oldBody === '' ? undefined : oldBody
+          for (const field of ['time', 'observer']) if (values[field] === '') delete values[field]
           const item = record(values)
           if (item.text.split('\n').some(hasCorrectionHead)) fail('INVALID_ENTRY', '更正指令不是条目正文；不要作为新增保存。')
           const short = item.title.includes('」') ? new Set() : approvedLinesFor(lines, `更正「${item.title}」：${item.text}`)
